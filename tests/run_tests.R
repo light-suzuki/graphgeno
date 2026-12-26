@@ -51,5 +51,26 @@ err <- tryCatch({ graph_genotype(bad, gg_read(file.path("examples", "f2_example"
                 error = function(e) conditionMessage(e))
 check(grepl("not in `codes`", err), "unknown genotype code is an error")
 
+## Numeric codes and factors must select by name even when their levels are reversed.
+mk <- data.frame(id = c("a", "parent"), pos = factor(c("12000000", "2000000")))
+tiny <- function(markers = mk, ...) {
+  graph_genotype(data.frame(sample = 42, a = 0, parent = factor("1"), trait = 0),
+                 markers, c("a", "parent"),
+                 list("1" = list(label = "one", fill = "red"), "0" = list(label = "zero", fill = "blue")),
+                 tempfile(), formats = "pdf", parents = data.frame(sample = factor("P"), code = factor("0")),
+                 traits = list(list(column = "trait", type = "text", header = "Trait", labels = c("0" = "absent"))),
+                 ...)
+}
+small <- tiny()
+check(identical(names(small$values), c("sample", "parent", "a", "trait")) &&
+      identical(small$values$parent, c("0", "1")) && identical(small$values$a, c("0", "0")),
+      "numeric and factor codes use names and preserve the marker named parent")
+check(all(c("2.000", "12.000", "absent") %in% small$layout$label), "factor coordinates and numeric trait labels")
+check(inherits(try(tiny(rbind(mk, mk[1, ])), silent = TRUE), "try-error"), "duplicate marker position rejected")
+check(inherits(try(tiny(transform(mk, pos = c(NA, 1))), silent = TRUE), "try-error"), "missing marker position rejected")
+before <- dev.cur()
+check(inherits(try(tiny(highlight = list(column = "absent")), silent = TRUE), "try-error") &&
+      identical(before, dev.cur()), "drawing failure closes the figure device")
+
 cat(if (fails == 0) "\nall tests passed\n" else sprintf("\n%d test(s) failed\n", fails))
 quit(status = if (fails == 0) 0 else 1)

@@ -104,35 +104,47 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
                            receipt = TRUE, formats = c("png", "pdf")) {
   S <- style
   stopifnot(is.data.frame(genotypes), "sample" %in% names(genotypes))
-  pos_all <- setNames(as.numeric(markers$pos), markers$id)
+  if (!is.null(parents)) stopifnot(is.data.frame(parents), all(c("sample", "code") %in% names(parents)))
+  columns <- as.character(columns)
+  if (!length(columns)) stop("no marker columns")
+  if (anyNA(columns) || any(!nzchar(columns)) || anyDuplicated(columns) ||
+      anyDuplicated(markers$id[markers$id %in% columns]) ||
+      anyDuplicated(names(genotypes)[names(genotypes) %in% columns]))
+    stop("selected marker ids must be nonempty and unique")
+  positions <- if (is.factor(markers$pos)) as.character(markers$pos) else markers$pos
+  pos_all <- setNames(as.numeric(positions), markers$id)
   miss <- setdiff(columns, names(pos_all))
   if (length(miss)) stop("markers without a position: ", paste(miss, collapse = ", "))
   miss <- setdiff(columns, names(genotypes))
   if (length(miss)) stop("marker columns missing from genotypes: ", paste(miss, collapse = ", "))
   cols <- columns[order(pos_all[columns])]
   pos <- pos_all[cols]
+  if (any(!is.finite(pos) | pos < 0)) stop("invalid marker position")
 
   ## rows: parents first
   tcols <- vapply(traits, function(t) t$column, "")
-  take <- function(d, i, col) if (col %in% names(d)) d[[col]][i] else NA_character_
+  ## Codes, sample ids and phenotype keys are names, even when read as numbers or factors.
+  take <- function(d, i, col) if (col %in% names(d)) as.character(d[[col]][i]) else NA_character_
   rows <- list()
   if (!is.null(parents)) for (i in seq_len(nrow(parents))) {
-    r <- c(list(sample = parents$sample[i], parent = TRUE),
-           setNames(as.list(rep(parents$code[i], length(cols))), cols),
+    r <- c(list(sample = take(parents, i, "sample")),
+           setNames(as.list(rep(take(parents, i, "code"), length(cols))), cols),
            setNames(lapply(tcols, function(cc) take(parents, i, cc)), tcols))
     rows[[length(rows) + 1]] <- r
   }
   for (i in seq_len(nrow(genotypes))) {
-    r <- c(list(sample = genotypes$sample[i], parent = FALSE),
-           setNames(lapply(cols, function(cc) genotypes[[cc]][i]), cols),
+    r <- c(list(sample = take(genotypes, i, "sample")),
+           setNames(lapply(cols, function(cc) take(genotypes, i, cc)), cols),
            setNames(lapply(tcols, function(cc) take(genotypes, i, cc)), tcols))
     rows[[length(rows) + 1]] <- r
   }
+  if (!length(rows)) stop("no samples to draw")
   R <- do.call(rbind, lapply(rows, function(r) as.data.frame(r, check.names = FALSE, stringsAsFactors = FALSE)))
+  if (anyNA(R$sample) || any(!nzchar(R$sample))) stop("missing sample id")
   bad <- setdiff(unique(na.omit(unlist(R[cols]))), names(codes))
   if (length(bad)) stop("genotype codes not in `codes`: ", paste(bad, collapse = ", "))
-  npar <- sum(R$parent); n <- nrow(R); k <- length(cols)
-  if (k < 1) stop("no marker columns")
+  npar <- if (is.null(parents)) 0L else nrow(parents)
+  n <- nrow(R); k <- length(cols)
 
   ## horizontal layout (cm)
   W <- S$width
@@ -253,7 +265,7 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
     for (i in seq_len(n)) {
       s <- R$sample[i]
       sfx <- if (!is.null(suffix[[s]])) suffix[[s]] else ""
-      tx(x0 - 0.12, ys[i], as.expression(gg_row_label(s, bold = R$parent[i] || s %in% bold, suffix = sfx)), adj = c(1, 0.5))
+      tx(x0 - 0.12, ys[i], as.expression(gg_row_label(s, bold = i <= npar || s %in% bold, suffix = sfx)), adj = c(1, 0.5))
     }
 
     ## 5) legend (codes in the order given)
@@ -278,9 +290,8 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
     else if (dev == "pdf") cairo_pdf(f, width = W / 2.54, height = H / 2.54, family = S$font, pointsize = S$pt, bg = "white")
     else stop("unknown format: ", dev)
     LOG$on <- is.null(layout); LOG$rows <- list()
-    draw()
+    tryCatch(draw(), finally = dev.off())
     if (LOG$on) layout <- do.call(rbind, LOG$rows)
-    dev.off()
   }
   overlaps <- gg_overlaps(layout)
   if (receipt) {

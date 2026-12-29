@@ -25,6 +25,8 @@ gg_style <- function(...) {
     pitch = 0.36,              # row spacing (cm)
     bar = 0.62,                # bar height as a fraction of pitch
     parent_gap = 0.45,         # extra gap after the parent rows, as a fraction of pitch
+    block_gap = 0.75,          # extra gap at each requested row break, in pitches
+    guide = "#8493A3",         # marker centres in a locus figure
     label_angle = 55,          # rotation of the Mb labels
     label_gap = 0.36,          # minimum horizontal spacing of Mb labels (cm)
     digits = 3,                # decimals of the Mb labels
@@ -97,11 +99,17 @@ gg_spread <- function(xs, gap, left, right) {
 ## dagger    : marker ids whose Mb label gets a dagger
 ## file      : output path without extension; writes .png and .pdf
 ## receipt   : TRUE writes <file>_values.tsv (what was drawn) and <file>_layout.tsv
+## locus     : list(markers = c("left", "right"), label = "QtlX") frames two marker centres
+## variant   : list(column = "marker", label = "Variant", colour = "#763CAB")
+## break_after: sample names or row numbers in genotypes (excluding the parents)
+## mark_legend: labels for the red circle and black cross, in that order
 graph_genotype <- function(genotypes, markers, columns, codes, file,
                            parents = NULL, traits = list(), interval = NULL, highlight = NULL,
                            chrom_label = "", chrom_length = NULL, bold = character(),
                            suffix = list(), dagger = character(), style = gg_style(),
-                           receipt = TRUE, formats = c("png", "pdf")) {
+                           receipt = TRUE, formats = c("png", "pdf"),
+                           locus = NULL, variant = NULL, break_after = NULL,
+                           axis_label = "Mb", mark_legend = NULL, bold_parents = TRUE) {
   S <- style
   stopifnot(is.data.frame(genotypes), "sample" %in% names(genotypes))
   if (!is.null(parents)) stopifnot(is.data.frame(parents), all(c("sample", "code") %in% names(parents)))
@@ -120,6 +128,36 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
   cols <- columns[order(pos_all[columns])]
   pos <- pos_all[cols]
   if (any(!is.finite(pos) | pos < 0)) stop("invalid marker position")
+  guides <- !is.null(locus) || !is.null(variant)
+  if ("chrom" %in% names(markers)) {
+    chromosomes <- as.character(markers$chrom[match(cols, markers$id)])
+    if (length(unique(chromosomes[!is.na(chromosomes) & nzchar(chromosomes)])) > 1)
+      stop("select markers from one chromosome per physical axis")
+  }
+  edges <- integer()
+  var_j <- integer()
+  valid_label <- function(x) is.character(x) && length(x) == 1L && !is.na(x) && nzchar(x)
+  if (!valid_label(axis_label)) stop("axis_label must be a nonempty string")
+  if (!is.null(locus)) {
+    if (!is.null(highlight)) stop("choose a locus frame or a single highlight column")
+    edges <- sort(match(locus$markers, cols), na.last = TRUE)
+    if (length(edges) != 2 || anyNA(edges) || pos[edges[1]] == pos[edges[2]] ||
+        !valid_label(locus$label))
+      stop("locus requires a label and two displayed markers at distinct positions")
+    if (!is.null(interval) && !identical(sort(as.numeric(interval)), as.numeric(pos[edges])))
+      stop("interval must match the locus markers")
+    interval <- pos[edges]
+  }
+  if (!is.null(variant)) {
+    var_j <- match(variant$column, cols)
+    if (length(var_j) != 1 || is.na(var_j) || !valid_label(variant$label))
+      stop("variant requires a displayed marker column and a label")
+    if (is.null(variant$colour)) variant$colour <- "#763CAB"
+  }
+  if (!is.null(mark_legend) &&
+      (!is.character(mark_legend) || length(mark_legend) != 2 || !all(vapply(mark_legend, valid_label, logical(1))) ||
+       !any(vapply(traits, function(t) identical(t$type, "mark"), logical(1)))))
+    stop("mark_legend requires a mark trait and two labels (circle, cross)")
 
   ## rows: parents first
   tcols <- vapply(traits, function(t) t$column, "")
@@ -145,25 +183,42 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
   if (length(bad)) stop("genotype codes not in `codes`: ", paste(bad, collapse = ", "))
   npar <- if (is.null(parents)) 0L else nrow(parents)
   n <- nrow(R); k <- length(cols)
+  cuts <- integer()
+  if (length(break_after)) {
+    ids <- as.character(genotypes$sample)
+    if (is.character(break_after)) {
+      if (anyDuplicated(ids)) stop("break_after by name requires unique sample ids")
+      cuts <- match(break_after, ids)
+    } else if (is.numeric(break_after)) cuts <- break_after
+    if (!length(cuts) || any(!is.finite(cuts)) || any(cuts != floor(cuts)) ||
+        any(cuts < 1 | cuts >= length(ids)) || anyDuplicated(cuts))
+      stop("break_after must identify distinct rows before the final plant")
+    cuts <- sort(npar + cuts)
+  }
 
   ## horizontal layout (cm)
   W <- S$width
   tw <- vapply(traits, function(t) if (is.null(t$width)) S$trait_width else t$width, 0)
   x0 <- S$label_width
   x1 <- W - sum(tw) - (if (length(tw)) 0.2 else 0.1)
+  if (!is.null(variant)) x1 <- min(x1, W - 0.6 - nchar(variant$label, type = "width") * S$pt * 0.022)
+  if (x1 <= x0 || (guides && (k - 1) * S$label_gap > x1 - x0 + 0.15))
+    stop("increase the figure width or select fewer marker columns")
   cw <- (x1 - x0) / k
   col_x <- x0 + (seq_len(k) - 0.5) * cw
   ph_x <- x1 + 0.1 + cumsum(tw) - tw / 2
   lo <- min(pos); hi <- max(pos)
   tick_x <- if (k == 1) col_x else col_x[1] + (pos - lo) / max(hi - lo, 1) * (col_x[k] - col_x[1])
+  lab_x <- gg_spread(tick_x, S$label_gap, x0 - 0.25, x1 - 0.1)
 
   ## vertical layout (cm, downwards)
   pitch <- S$pitch
   y_chr <- 0.62; y_zoom <- 1.02; y_axis <- 2.55; y_hdr <- 3.25
   y0 <- y_hdr + 0.28 + pitch / 2
   ys <- y0 + (seq_len(n) - 1) * pitch + ifelse(seq_len(n) > npar & npar > 0, pitch * S$parent_gap, 0)
+  if (length(cuts)) ys <- ys + findInterval(seq_len(n) - 1, cuts) * pitch * S$block_gap
   y_last <- ys[n] + pitch / 2
-  y_leg <- y_last + (if (!is.null(highlight)) 0.62 else 0.32) + 0.12
+  y_leg <- y_last + (if (!is.null(highlight) || !is.null(locus)) 0.62 else 0.32) + 0.12
   H <- y_leg + 0.28
 
   ## recording of text boxes (device inches) for the overlap check
@@ -186,7 +241,7 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
     }
   }
   sg <- function(x0_, y0_, x1_, y1_, col = S$grey, lwd = S$lwd) segments(x0_, y0_, x1_, y1_, col = col, lwd = lwd, lend = 1)
-  pl <- function(x, y) for (i in seq_len(length(x) - 1)) sg(x[i], y[i], x[i + 1], y[i + 1])
+  pl <- function(x, y, ...) for (i in seq_len(length(x) - 1)) sg(x[i], y[i], x[i + 1], y[i + 1], ...)
   mark <- function(x, y, pch, col, cex, lwd = 1) {
     points(x, y, pch = pch, col = col, cex = cex, lwd = lwd)
     if (LOG$on) { p <- to_in(x, y); r <- 0.035 * cex; rec("symbol", "", p[1] + c(-r, r, r, -r), p[2] + c(-r, -r, r, r)) }
@@ -212,30 +267,61 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
 
     ## 2) physical axis, marker ticks, candidate interval, leader lines
     sg(x0, y_axis, x1, y_axis, col = "black", lwd = 1.5)
-    tx(x0 - 0.12, y_axis, "Mb", adj = c(1, 0.5))
+    tx(x0 - 0.12, y_axis, axis_label, adj = c(1, 0.5))
     if (!is.null(interval)) {
       b <- sort(as.numeric(interval))
       bx <- if (k == 1) rep(tick_x, 2) else col_x[1] + (pmin(pmax(b, lo), hi) - lo) / max(hi - lo, 1) * (col_x[k] - col_x[1])
       segments(bx[1], y_axis, bx[2], y_axis, col = S$red, lwd = 4.3, lend = 1)
     }
-    lab_x <- gg_spread(tick_x, S$label_gap, x0 - 0.25, x1 - 0.1)
     for (j in seq_len(k)) {
       t <- tick_x[j]; l <- lab_x[j]
       segments(t, y_axis - 0.08, t, y_axis + 0.08, col = "black", lwd = 1)
       pl(c(t, t, l, l), c(y_axis - 0.08, y_axis - 0.16, y_axis - 0.40, y_axis - 0.46))
       lab <- formatC(pos[j] / 1e6, format = "f", digits = S$digits)
       if (cols[j] %in% dagger) lab <- paste0(lab, "†")
-      is_hl <- !is.null(highlight) && cols[j] == highlight$column
+      is_hl <- (!is.null(highlight) && cols[j] == highlight$column) || j %in% var_j
       tx(l - 0.03, y_axis - 0.5, lab, adj = c(0, 0.5), srt = S$label_angle, font = if (is_hl) 2 else 1)
-      pl(c(t, t, col_x[j], col_x[j]), c(y_axis + 0.08, y_axis + 0.2, y_hdr - 0.16, y_hdr))
+      if (!j %in% c(edges, var_j))
+        pl(c(t, t, col_x[j], col_x[j]), c(y_axis + 0.08, y_axis + 0.2, y_hdr - 0.16, y_hdr))
     }
 
     ## 3) genotype bars
     bh <- pitch * S$bar
-    for (i in seq_len(n)) for (j in seq_len(k)) {
-      v <- R[i, cols[j]]
-      fill <- if (is.na(v)) "white" else codes[[v]]$fill
-      rect(x0 + (j - 1) * cw, ys[i] - bh / 2, x0 + j * cw, ys[i] + bh / 2, col = fill, border = S$edge, lwd = 0.55)
+    for (i in seq_len(n)) {
+      for (j in seq_len(k)) {
+        v <- R[i, cols[j]]
+        fill <- if (is.na(v)) "white" else codes[[v]]$fill
+        rect(x0 + (j - 1) * cw, ys[i] - bh / 2, x0 + j * cw, ys[i] + bh / 2,
+             col = fill, border = if (guides) NA else S$edge, lwd = 0.55)
+      }
+      if (guides) rect(x0, ys[i] - bh / 2, x1, ys[i] + bh / 2, border = S$edge, lwd = 0.55)
+    }
+    if (guides) {
+      ## The change in colour is half way between marker centres. Vertical
+      ## lines and the two sides of the locus frame pass through the centres.
+      centres <- col_x[!seq_along(col_x) %in% edges]
+      if (length(centres)) sg(centres, y_hdr, centres, y_last, col = S$guide, lwd = 0.45)
+    }
+    if (!is.null(locus)) {
+      for (j in edges)
+        pl(c(tick_x[j], tick_x[j], col_x[j], col_x[j]),
+           c(y_axis, y_axis + 0.2, y_hdr - 0.16, y_last), col = "black", lwd = 1.6)
+      sg(col_x[edges[1]], ys[1] - pitch / 2, col_x[edges[2]], ys[1] - pitch / 2,
+         col = "black", lwd = 1.6)
+      sg(col_x[edges[1]], y_last, col_x[edges[2]], y_last, col = "black", lwd = 1.6)
+      tx(mean(col_x[edges]), y_last + 0.1,
+         as.expression(bquote(italic(.(locus$label)) ~ "locus")), adj = c(0.5, 1))
+    }
+    if (!is.null(variant)) {
+      diamond <- function(x, y) mark(x, y, 18, variant$colour, cex = 1.45)
+      pl(c(tick_x[var_j], tick_x[var_j], col_x[var_j], col_x[var_j]),
+         c(y_axis, y_axis + 0.2, y_hdr - 0.16, y_hdr), col = variant$colour, lwd = 1.1)
+      diamond(tick_x[var_j], y_axis)
+      diamond(col_x[var_j], y_hdr)
+      x_text <- W - 0.15 - strwidth(variant$label, "user", family = S$font)
+      if (x_text - 0.32 < x1) stop("shorten the variant label or increase the right margin")
+      diamond(x_text - 0.2, y_axis)
+      tx(x_text, y_axis, variant$label, adj = c(0, 0.5))
     }
     if (!is.null(highlight)) {
       j <- match(highlight$column, cols)
@@ -265,17 +351,27 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
     for (i in seq_len(n)) {
       s <- R$sample[i]
       sfx <- if (!is.null(suffix[[s]])) suffix[[s]] else ""
-      tx(x0 - 0.12, ys[i], as.expression(gg_row_label(s, bold = i <= npar || s %in% bold, suffix = sfx)), adj = c(1, 0.5))
+      tx(x0 - 0.12, ys[i], as.expression(gg_row_label(s, bold = (bold_parents && i <= npar) || s %in% bold,
+                                                    suffix = sfx)), adj = c(1, 0.5))
     }
 
     ## 5) legend (codes in the order given)
-    items <- vapply(codes, function(z) z$label, "")
+    items <- c(vapply(codes, function(z) z$label, ""), mark_legend)
     wd <- strwidth(items, "user", cex = 1, family = S$font)
     sw <- 0.42; sp <- 0.1; sep <- 0.5
+    if (!is.null(mark_legend)) {
+      sep <- min(sep, (W - 0.3 - sum(sw + sp + wd)) / (length(items) - 1))
+      if (sep < 0.15) stop("increase the figure width or shorten the legend labels")
+    }
     tot <- sum(sw + sp + wd) + sep * (length(items) - 1)
-    x <- (x0 + x1) / 2 - tot / 2
+    x <- (if (!is.null(mark_legend)) W else x0 + x1) / 2 - tot / 2
     for (q in seq_along(items)) {
-      rect(x, y_leg - 0.1, x + sw, y_leg + 0.1, col = codes[[q]]$fill, border = S$edge, lwd = 0.55)
+      if (q <= length(codes))
+        rect(x, y_leg - 0.1, x + sw, y_leg + 0.1, col = codes[[q]]$fill, border = S$edge, lwd = 0.55)
+      else if (q == length(codes) + 1)
+        mark(x + sw / 2, y_leg, 1, S$red, cex = 1.45)
+      else
+        mark(x + sw / 2, y_leg, 4, S$ink, cex = 1.1)
       tx(x + sw + sp, y_leg, items[[q]], adj = c(0, 0.5))
       x <- x + sw + sp + wd[q] + sep
     }
@@ -294,15 +390,29 @@ graph_genotype <- function(genotypes, markers, columns, codes, file,
     if (LOG$on) layout <- do.call(rbind, LOG$rows)
   }
   overlaps <- gg_overlaps(layout)
+  if (guides) {
+    positions <- data.frame(id = cols, bp = unname(pos), axis_cm = unname(tick_x), label_cm = unname(lab_x),
+                            left_cm = col_x - cw / 2, centre_cm = col_x, right_cm = col_x + cw / 2,
+                            locus_edge = seq_len(k) %in% edges, variant = seq_len(k) %in% var_j)
+    if ("chrom" %in% names(markers)) positions$chrom <- chromosomes
+  }
   if (receipt) {
-    write.table(R[, c("sample", cols, tcols)], paste0(file, "_values.tsv"), sep = "\t", quote = FALSE,
-                row.names = FALSE, na = "", fileEncoding = "UTF-8")
-    write.table(layout, paste0(file, "_layout.tsv"), sep = "\t", quote = FALSE, row.names = FALSE, fileEncoding = "UTF-8")
+    write_receipt <- function(data, suffix, na = "NA") {
+      needs_quotes <- function(x) any(grepl('[\t\r\n"]', x))
+      quote <- needs_quotes(names(data)) || any(vapply(data, needs_quotes, logical(1)))
+      write.table(data, paste0(file, suffix), sep = "\t", quote = quote, qmethod = "double",
+                  row.names = FALSE, na = na, fileEncoding = "UTF-8")
+    }
+    write_receipt(R[, c("sample", cols, tcols)], "_values.tsv", na = "")
+    write_receipt(layout, "_layout.tsv")
+    if (guides) write_receipt(positions, "_markers.tsv")
   }
   if (nrow(overlaps)) warning(sprintf("%s: %d overlapping text/symbol pairs (see return value $overlaps)",
                                       basename(file), nrow(overlaps)), call. = FALSE)
-  invisible(list(values = R[, c("sample", cols, tcols)], layout = layout, overlaps = overlaps,
-                 size_cm = c(width = W, height = H)))
+  result <- list(values = R[, c("sample", cols, tcols)], layout = layout, overlaps = overlaps,
+                 size_cm = c(width = W, height = H))
+  if (guides) result$markers <- positions
+  invisible(result)
 }
 
 ## pairs of recorded text/symbol boxes (rotated rectangles) that overlap by more than `tol` inches.
